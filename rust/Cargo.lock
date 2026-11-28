@@ -5980,7 +5980,6 @@ dependencies = [
  "vllm-llm",
  "vllm-metrics",
  "vllm-proto",
- "vllm-remote-llm",
  "vllm-text",
  "vllm-tokenizer",
  "zeromq",
