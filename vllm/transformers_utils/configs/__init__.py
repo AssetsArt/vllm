@@ -85,6 +85,8 @@ _CLASS_TO_MODULE: dict[str, str] = {
     "Inkling2ModelConfig": "vllm.models.inkling2.configs",
     "Inkling2MMConfig": "vllm.models.inkling2.configs",
     "Inkling2LoopMMConfig": "vllm.models.inkling2.configs",
+    "LokalN1Config": "vllm.models.lokal_n1.config",
+    "LokalN1TextConfig": "vllm.models.lokal_n1.config",
     # Upstream Transformers classes registered in _CONFIG_REGISTRY
     "DeepseekV3Config": "transformers",
     "HyperCLOVAXConfig": "transformers",

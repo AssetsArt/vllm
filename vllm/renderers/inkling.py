@@ -129,7 +129,7 @@ class InklingRenderer(BaseHfRenderer[HfTokenizer]):
         # payload text never encodes to framing tokens.
         self._is_inkling2 = getattr(
             self.model_config.hf_config, "model_type", None
-        ) in ("inkling2", "inkling2_loop")
+        ) in ("inkling2", "inkling2_loop", "lokal_n1")
         self._inkling_tokenizer = _HfBackedTmlTokenizer(
             self.get_tokenizer(), split_special_tokens=self._is_inkling2
         )

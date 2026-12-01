@@ -125,6 +125,7 @@ DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
         "KimiK3MTPModel",
         "KimiK31ForConditionalGeneration",
         "KimiLinearForCausalLM",
+        "LokalN1ForConditionalGeneration",
         "MiniCPM5MoEForCausalLM",
         "MiniMaxM3SparseForCausalLM",
         "MiniMaxM3SparseForConditionalGeneration",
@@ -1619,6 +1620,7 @@ class VllmConfig:
             in (
                 "Inkling2ForConditionalGeneration",
                 "Inkling2LoopForConditionalGeneration",
+                "LokalN1ForConditionalGeneration",
             )
             and self.speculative_config is None
         ):

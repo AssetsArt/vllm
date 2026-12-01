@@ -240,6 +240,8 @@ _CONFIG_REGISTRY: dict[str, type[PreTrainedConfig]] = LazyConfigDict(
     inkling2="Inkling2MMConfig",
     inkling2_loop="Inkling2LoopMMConfig",
     inkling2_model="Inkling2ModelConfig",
+    lokal_n1="LokalN1Config",
+    lokal_n1_text="LokalN1TextConfig",
 )
 
 _SPECULATIVE_DECODING_CONFIGS: set[str] = {"eagle", "speculators"}

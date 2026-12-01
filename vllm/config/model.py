@@ -836,6 +836,7 @@ class ModelConfig:
                 "InklingForConditionalGeneration",
                 "Inkling2ForConditionalGeneration",
                 "Inkling2LoopForConditionalGeneration",
+                "LokalN1ForConditionalGeneration",
             ):
                 self.tokenizer_mode = "inkling"
 

@@ -491,6 +491,10 @@ _MULTIMODAL_MODELS = {
         "vllm.models.inkling2",
         "Inkling2ForConditionalGeneration",
     ),
+    "LokalN1ForConditionalGeneration": (
+        "vllm.models.lokal_n1",
+        "LokalN1ForConditionalGeneration",
+    ),
     "KimiK31ForConditionalGeneration": (
         "vllm.models.kimi_k3",
         "KimiK3ForConditionalGeneration",
