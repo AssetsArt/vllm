@@ -439,8 +439,11 @@ class LokalN1MoE(nn.Module):
     def _load_low_rank(self) -> None:
         t = self.stored
         p_ids, lb_ids = t.pop("p_ids").long(), t.pop("lb_ids").long()
-        assert (len(p_ids), len(lb_ids)) == (self.num_p, self.num_e)
-        assert len(p_ids) + len(lb_ids) == self.num_experts
+        every = torch.cat((p_ids, lb_ids)).sort().values.cpu()
+        if (len(p_ids), len(lb_ids)) != (self.num_p, self.num_e) or not torch.equal(
+            every, torch.arange(self.num_experts)
+        ):
+            raise ValueError("p4lb layers need p_ids and lb_ids covering every expert")
         self.router[p_ids] = t.pop("p.router").to(torch.bfloat16)
         self.router[lb_ids] = t.pop("lb.router").to(torch.bfloat16)
         self.router_bias.copy_(t.pop("gate.bias").float())
@@ -450,6 +453,8 @@ class LokalN1MoE(nn.Module):
                 raise ValueError(f"p4.{name}: unexpected NVFP4 tensor shapes")
         self.p = _Nvfp4Part(t)
         self.lb = _LowRankPart(t, self.shapes)
+        if self.lb.num_experts != self.num_e:
+            raise ValueError("lb tensors do not hold one expert per lb_ids entry")
         assert not t, sorted(t)
         dev = self.router.device
         minus = torch.full((1,), -1, dtype=torch.int32, device=dev)
