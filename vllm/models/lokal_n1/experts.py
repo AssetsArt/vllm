@@ -341,35 +341,42 @@ class _LowRankPart:
             self.rank[name] = r
         self.num_experts = num
 
-    def gemm_into(self, name, inputs, out, local, top_k):
+    def gemm_into(self, name, inputs, out, local, top_k, aligns):
         """Writes the rows of `out` whose expert is low-rank; `local` `[rows]`
-        holds each row's low-rank expert (-1: another part's)."""
+        holds each row's low-rank expert (-1: another part's); `aligns` gives
+        the row groupings of `local` ("lb") and of its (expert, path) rows
+        ("pair")."""
         rows, k = local.numel(), inputs.shape[1]
         scaled = torch.empty((rows * 2, k), dtype=torch.bfloat16, device=inputs.device)
         block = 256
         _path_scale_kernel[(rows, 2, triton.cdiv(k, block))](
             inputs, local, self.g[name], scaled, TOPK=top_k, K=k, B=block
         )
-        paths = torch.arange(2, device=local.device, dtype=local.dtype)
-        pair = torch.where(local[:, None] >= 0, local[:, None] * 2 + paths, -1)
         first, second = self.first[name], self.second[name]
         r = self.rank[name]
         inner = torch.empty((rows * 2, r), dtype=torch.bfloat16, device=inputs.device)
-        align = moe_align_block_size(
-            pair.reshape(-1, 1),
-            first.block_m(rows * 2),
-            first.num_experts,
-            ignore_invalid_experts=True,
-        )[:3]
+        align = aligns.get("pair", first.block_m(rows * 2))
         first.gemm_into(scaled, inner, align, 1, rows * 2)
         del scaled
-        align = moe_align_block_size(
-            local.reshape(-1, 1),
-            second.block_m(rows),
-            second.num_experts,
-            ignore_invalid_experts=True,
-        )[:3]
+        align = aligns.get("lb", second.block_m(rows))
         second.gemm_into(inner.view(rows, 2 * r), out, align, 1, rows)
+
+
+class _Aligns:
+    """Row groupings by expert (`moe_align_block_size`), made once per
+    (source, block size) and shared by the projections of a forward pass."""
+
+    def __init__(self, **sources: tuple[torch.Tensor, int]):
+        self.sources = sources
+        self.made: dict = {}
+
+    def get(self, name: str, m: int):
+        if (name, m) not in self.made:
+            ids, num_experts = self.sources[name]
+            self.made[name, m] = moe_align_block_size(
+                ids, m, num_experts, ignore_invalid_experts=True
+            )[:3]
+        return self.made[name, m]
 
 
 class LokalN1MoE(nn.Module):
@@ -469,29 +476,30 @@ class LokalN1MoE(nn.Module):
     def _experts_low_rank(self, x, ids, weights, src2dst):
         tokens, topk = ids.shape
         rows = tokens * topk
-        local_p = self.p_ext[ids]
         local_lb = self.lb_ext[ids].reshape(-1)
+        paths = torch.arange(2, device=ids.device, dtype=local_lb.dtype)
+        pair = torch.where(local_lb[:, None] >= 0, local_lb[:, None] * 2 + paths, -1)
+        aligns = _Aligns(
+            p=(self.p_ext[ids], self.p.num_experts),
+            lb=(local_lb.reshape(-1, 1), self.num_e),
+            pair=(pair.reshape(-1, 1), 2 * self.num_e),
+        )
         gate_up = torch.empty(
             (rows, self.shapes[0][0]), dtype=torch.bfloat16, device=x.device
         )
-        align = {
-            n: moe_align_block_size(
-                local_p,
-                self.p.block_m(n, rows),
-                self.p.num_experts,
-                ignore_invalid_experts=True,
-            )[:3]
-            for n in ("w13", "w2")
-        }
-        self.p.gemm_into("w13", x, gate_up, align["w13"], topk, rows)
-        self.lb.gemm_into("w13", x, gate_up, local_lb, topk)
+        self.p.gemm_into(
+            "w13", x, gate_up, aligns.get("p", self.p.block_m("w13", rows)), topk, rows
+        )
+        self.lb.gemm_into("w13", x, gate_up, local_lb, topk, aligns)
         activated = swiglu(gate_up, weights, src2dst, self.gate_cap, self.up_cap)
         del gate_up
         down = torch.empty(
             (rows, self.shapes[1][0]), dtype=torch.bfloat16, device=x.device
         )
-        self.p.gemm_into("w2", activated, down, align["w2"], 1, rows)
-        self.lb.gemm_into("w2", activated, down, local_lb, 1)
+        self.p.gemm_into(
+            "w2", activated, down, aligns.get("p", self.p.block_m("w2", rows)), 1, rows
+        )
+        self.lb.gemm_into("w2", activated, down, local_lb, 1, aligns)
         return down
 
     def _group(self, ids: torch.Tensor, rows: int, m: int):
