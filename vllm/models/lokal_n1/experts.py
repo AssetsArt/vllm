@@ -196,6 +196,8 @@ class _Gemm:
         from vllm.utils.humming import ModeloptNvfp4WeightSchema
 
         num, n, k = codes.shape[0], codes.shape[1], codes.shape[2] * 2
+        if tuple(scale.shape) != (num, n, k // 16) or tuple(factor.shape) != (num,):
+            raise ValueError("p4: unexpected NVFP4 tensor shapes")
         tensors = {
             "weight": codes.contiguous(),
             "weight_scale": scale.view(torch.float8_e4m3fn).contiguous(),
@@ -315,7 +317,16 @@ class _LowRankPart:
             u, v = stored.pop(f"lb.{name}.u"), stored.pop(f"lb.{name}.v")
             h, g, l_ = (stored.pop(f"lb.{name}.{x}") for x in ("h", "g", "l"))
             num, r = v.shape[0], v.shape[1] // 2
-            assert r % 64 == 0 and v.shape[2] * 8 == k and u.shape[1] == n, (r, k, n)
+            shapes_ok = (
+                r % 64 == 0
+                and tuple(v.shape) == (num, 2 * r, k // 8)
+                and tuple(u.shape) == (num, n, 2 * r // 8)
+                and tuple(h.shape) == (num, 2, n)
+                and tuple(g.shape) == (num, 2, k)
+                and tuple(l_.shape) == (num, 2, r)
+            )
+            if not shapes_ok:
+                raise ValueError(f"lb.{name}: unexpected low-rank tensor shapes")
             codes = torch.cat([_signs(v[a : a + 8]) + 2 for a in range(0, num, 8)])
             scale = l_.reshape(num * 2, r, 1).expand(-1, -1, k // 64).to(torch.bfloat16)
             self.first[name] = _Gemm.uint(codes.view(num * 2, r, k), scale, 2)
@@ -433,6 +444,10 @@ class LokalN1MoE(nn.Module):
         self.router[p_ids] = t.pop("p.router").to(torch.bfloat16)
         self.router[lb_ids] = t.pop("lb.router").to(torch.bfloat16)
         self.router_bias.copy_(t.pop("gate.bias").float())
+        for name, (n, k) in zip(("w13", "w2"), self.shapes):
+            codes = t[f"p4.{name}.codes"]
+            if tuple(codes.shape) != (self.num_p, n, k // 2):
+                raise ValueError(f"p4.{name}: unexpected NVFP4 tensor shapes")
         self.p = _Nvfp4Part(t)
         self.lb = _LowRankPart(t, self.shapes)
         assert not t, sorted(t)
