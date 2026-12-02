@@ -1,13 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""lokal-n1 experts: per layer, `p` experts in 3 bits and `e` in 2 bits.
+"""lokal-n1 experts.
 
-File tensors per layer `L` (`lean.layers.L.`): `{p,e}_ids` (the experts' ids
-among the original 128), `{p,e}.router` (their router rows), and
+Format `lean` (`expert_format` absent): per layer, `p` experts in 3 bits and
+`e` in 2 bits. File tensors per layer `L` (`lean.layers.L.`): `{p,e}_ids` (the
+experts' ids among the original 128), `{p,e}.router` (their router rows), and
 `{p,e}.{w13,w2}.{codes,scale}`: bit-packed codes (first value in the lowest
 bits), value = (code - 2^(bits-1)) * scale, one bf16 scale per 64 values of a
 row; `w13` rows are the gate rows, then the up rows. The router keeps the
 original 128 ids; the missing experts get a bias of -1e4.
+
+Format `p4lb`: every expert is kept. `p_ids`, `p.router` and
+`p4.{w13,w2}.{codes,scale,factor}`: NVFP4 experts as Inkling 2 stores them
+(`w13` rows alternate gate and up). `lb_ids`, `lb.router` and
+`lb.{w13,w2}.{u,v,h,g,l}`: binary low-rank experts with two paths `p` of rank
+`r`, `y = sum_p h_p * (U_p @ (l_p * (V_p^T @ (g_p * x))))` with
+`U_p, V_p` in {-1, +1}: `v` `[n, 2r, K / 8]` and `u` `[n, N, 2r / 8]` are bit
+rows (bit `i` of byte `j` is column `8j + i`, 1 = +1), path `p` = rank
+columns `[p r, (p + 1) r)`; `h` `[n, 2, N]`, `g` `[n, 2, K]`, `l` `[n, 2, r]`;
+`w13` rows are the gate rows, then the up rows.
 """
 
 import json
@@ -96,96 +107,121 @@ def _interleave(x: torch.Tensor) -> torch.Tensor:
     return torch.stack((x[:, :half], x[:, half:]), 2).flatten(1, 2)
 
 
-class _Part:
-    """One group of experts of a layer, all at the same bit width, on
-    Humming's indexed (MoE) kernel."""
+def _compute_config() -> str:
+    from vllm.utils.humming import GemmType
 
-    def __init__(self, stored: dict[str, torch.Tensor], part: str, bits: int, shapes):
-        from humming.ops import pack_weight
-        from humming.schema import HummingWeightSchema
+    return json.dumps(
+        {
+            "use_batch_invariant": envs.VLLM_BATCH_INVARIANT,
+            "use_f16_accum": False,
+            "gemm_type": GemmType.INDEXED.value,
+        }
+    )
 
+
+def _tuning(config) -> list:
+    from vllm.utils.humming import GemmType, get_heuristics_config
+
+    tuning = get_heuristics_config(
+        layer_config=config,
+        use_f16_accum=False,
+        use_batch_invariant=envs.VLLM_BATCH_INVARIANT,
+        gemm_type=GemmType.INDEXED,
+    )
+    for _, _, kernel_config in tuning:
+        # Stream-K's bf16 atomics change the result from run to run.
+        kernel_config["use_stream_k"] = False
+    return tuning
+
+
+class _Gemm:
+    """The stacked matrices `[E, N, K]` of one projection on Humming's indexed
+    (MoE) kernel; rows of the input go to their expert's matrix."""
+
+    def __init__(self, schema, tensors, n: int, k: int, num_experts: int, device):
         from vllm.utils.humming import (
-            GemmType,
             HummingInputSchema,
-            get_heuristics_config,
             prepare_and_transform_humming_tensors,
         )
 
-        self.configs, self.tensors, self.tunings, self.tuning_strs = {}, {}, {}, {}
-        for name, (n, k) in zip(("w13", "w2"), shapes):
-            codes = stored.pop(f"{part}.{name}.codes")
-            scale = stored.pop(f"{part}.{name}.scale")
-            num_experts = codes.shape[0]
-            packed = []
-            for a in range(0, num_experts, 8):
-                c = _unpack(codes[a : a + 8], bits)
-                if name == "w13":
-                    c = _interleave(c)
-                packed.append(pack_weight(c.contiguous(), bits))
-            if name == "w13":
-                scale = _interleave(scale)
-            del codes
-            schema = HummingWeightSchema(
-                b_dtype=f"uint{bits}", bs_dtype="bfloat16", weight_scale_group_size=64
-            )
-            schema, tensors = schema.convert_humming(
-                tensors={"weight": torch.cat(packed), "weight_scale": scale.contiguous()},
-                shape_n_stacks=[n],
-                shape_k_stacks=[k],
-                param_dtype=torch.bfloat16,
-                num_experts=num_experts,
-            )
-            del packed
-            config, tensors = prepare_and_transform_humming_tensors(
-                tensors=tensors,
-                shape_n=n,
-                shape_k=k,
-                pad_n_to_multiple=256,
-                pad_k_to_multiple=128,
-                input_schema=HummingInputSchema(),
-                weight_schema=schema,
-                num_experts=num_experts,
-                torch_dtype=torch.bfloat16,
-                device=scale.device,
-            )
-            tuning = get_heuristics_config(
-                layer_config=config,
-                use_f16_accum=False,
-                use_batch_invariant=envs.VLLM_BATCH_INVARIANT,
-                gemm_type=GemmType.INDEXED,
-            )
-            for _, _, kernel_config in tuning:
-                # Stream-K's bf16 atomics change the result from run to run.
-                kernel_config["use_stream_k"] = False
-            self.configs[name], self.tensors[name] = config, tensors
-            self.tunings[name], self.tuning_strs[name] = tuning, json.dumps(tuning)
-        self.num_experts = num_experts
-        self.compute_config = json.dumps(
-            {
-                "use_batch_invariant": envs.VLLM_BATCH_INVARIANT,
-                "use_f16_accum": False,
-                "gemm_type": GemmType.INDEXED.value,
-            }
+        schema, tensors = schema.convert_humming(
+            tensors=tensors,
+            shape_n_stacks=[n],
+            shape_k_stacks=[k],
+            param_dtype=torch.bfloat16,
+            num_experts=num_experts,
         )
-        self.locks = torch.zeros(2048, dtype=torch.int32, device=scale.device)
+        self.config, self.tensors = prepare_and_transform_humming_tensors(
+            tensors=tensors,
+            shape_n=n,
+            shape_k=k,
+            pad_n_to_multiple=256,
+            pad_k_to_multiple=128,
+            input_schema=HummingInputSchema(),
+            weight_schema=schema,
+            num_experts=num_experts,
+            torch_dtype=torch.bfloat16,
+            device=device,
+        )
+        self.tuning = _tuning(self.config)
+        self.tuning_str = json.dumps(self.tuning)
+        self.compute_config = _compute_config()
+        self.num_experts = num_experts
+        self.locks = torch.zeros(2048, dtype=torch.int32, device=device)
 
-    def block_m(self, name: str, rows: int) -> int:
-        for lower, upper, config in self.tunings[name]:
+    @classmethod
+    def uint(cls, codes: torch.Tensor, scale: torch.Tensor, bits: int):
+        """Unsigned codes `[E, N, K]` (value = (code - 2^(bits-1)) * scale),
+        one bf16 scale per 64 values of a row `[E, N, K / 64]`."""
+        from humming.ops import pack_weight
+        from humming.schema import HummingWeightSchema
+
+        num, n, k = codes.shape
+        packed = torch.cat(
+            [
+                pack_weight(codes[a : a + 8].to(torch.int32).contiguous(), bits)
+                for a in range(0, num, 8)
+            ]
+        )
+        schema = HummingWeightSchema(
+            b_dtype=f"uint{bits}", bs_dtype="bfloat16", weight_scale_group_size=64
+        )
+        tensors = {"weight": packed, "weight_scale": scale.contiguous()}
+        return cls(schema, tensors, n, k, num, codes.device)
+
+    @classmethod
+    def nvfp4(cls, codes: torch.Tensor, scale: torch.Tensor, factor: torch.Tensor):
+        """Inkling 2's NVFP4 experts: `[E, N, K / 2]` bytes, E4M3 scales
+        `[E, N, K / 16]`, one factor per expert."""
+        from vllm.utils.humming import ModeloptNvfp4WeightSchema
+
+        num, n, k = codes.shape[0], codes.shape[1], codes.shape[2] * 2
+        tensors = {
+            "weight": codes.contiguous(),
+            "weight_scale": scale.view(torch.float8_e4m3fn).contiguous(),
+            "weight_scale_2": factor.float().contiguous(),
+        }
+        return cls(ModeloptNvfp4WeightSchema(), tensors, n, k, num, codes.device)
+
+    def block_m(self, rows: int) -> int:
+        for lower, upper, config in self.tuning:
             if lower < rows <= upper:
                 return config["block_shape"][0]
         return 64
 
-    def gemm_into(self, name, inputs, out, alignment, top_k, valid_rows):
-        """Writes the rows of `out` whose expert is in this part."""
+    def gemm_into(self, inputs, out, alignment, top_k, valid_rows):
+        """Writes the rows of `out` whose expert is in this projection."""
         from vllm.utils.humming import humming_forward
 
-        tensors = self.tensors[name]
         sorted_ids, expert_ids, num_tokens_padded = alignment
+        extra = {}
+        if "weight_scale_2" in self.tensors:
+            extra["weight_scale_2"] = self.tensors["weight_scale_2"]
         return humming_forward(
-            self.configs[name],
+            self.config,
             inputs=inputs,
-            weight=tensors["weight"],
-            weight_scale=tensors.get("weight_scale"),
+            weight=self.tensors["weight"],
+            weight_scale=self.tensors.get("weight_scale"),
             outputs=out,
             locks=self.locks,
             sorted_ids=sorted_ids,
@@ -194,8 +230,135 @@ class _Part:
             top_k=top_k,
             valid_shape_m=valid_rows,
             compute_config=self.compute_config,
-            tuning_config=self.tuning_strs[name],
+            tuning_config=self.tuning_str,
+            **extra,
         )
+
+
+class _Part:
+    """One group of experts of a layer, all at the same bit width."""
+
+    def __init__(self, stored: dict[str, torch.Tensor], part: str, bits: int, shapes):
+        self.gemms = {}
+        for name in ("w13", "w2"):
+            codes = stored.pop(f"{part}.{name}.codes")
+            scale = stored.pop(f"{part}.{name}.scale")
+            chunks = []
+            for a in range(0, codes.shape[0], 8):
+                c = _unpack(codes[a : a + 8], bits)
+                chunks.append(_interleave(c) if name == "w13" else c)
+            if name == "w13":
+                scale = _interleave(scale)
+            del codes
+            self.gemms[name] = _Gemm.uint(torch.cat(chunks), scale, bits)
+        self.num_experts = self.gemms["w13"].num_experts
+
+    def block_m(self, name: str, rows: int) -> int:
+        return self.gemms[name].block_m(rows)
+
+    def gemm_into(self, name, inputs, out, alignment, top_k, valid_rows):
+        return self.gemms[name].gemm_into(inputs, out, alignment, top_k, valid_rows)
+
+
+class _Nvfp4Part(_Part):
+    """The NVFP4 experts (`p4.*`), rows as Inkling 2 stores them."""
+
+    def __init__(self, stored: dict[str, torch.Tensor]):
+        self.gemms = {
+            name: _Gemm.nvfp4(
+                stored.pop(f"p4.{name}.codes"),
+                stored.pop(f"p4.{name}.scale"),
+                stored.pop(f"p4.{name}.factor"),
+            )
+            for name in ("w13", "w2")
+        }
+        self.num_experts = self.gemms["w13"].num_experts
+
+
+def _signs(bits: torch.Tensor) -> torch.Tensor:
+    """Bit rows `[..., B]` -> int8 `[..., 8 B]` in {-1, +1}."""
+    shift = torch.arange(8, device=bits.device, dtype=torch.uint8)
+    b = (bits.unsqueeze(-1) >> shift) & 1
+    return (b.to(torch.int8) * 2 - 1).flatten(-2)
+
+
+@triton.jit
+def _path_scale_kernel(
+    X, Ids, G, Out, TOPK: tl.constexpr, K: tl.constexpr, B: tl.constexpr
+):
+    """`Out[2 row + p] = X[row / TOPK] * G[e, p]` for the rows of a low-rank
+    expert `e = Ids[row]` (zero for the other rows)."""
+    row = tl.program_id(0)
+    path = tl.program_id(1)
+    offs = tl.program_id(2) * B + tl.arange(0, B)
+    inside = offs < K
+    e = tl.load(Ids + row)
+    use = e >= 0
+    x = tl.load(X + (row // TOPK) * K + offs, mask=inside & use, other=0.0)
+    g = tl.load(
+        G + (tl.where(use, e, 0) * 2 + path) * K + offs, mask=inside & use, other=0.0
+    )
+    y = x.to(tl.float32) * g.to(tl.float32)
+    tl.store(Out + (row * 2 + path) * K + offs, y.to(tl.bfloat16), mask=inside)
+
+
+class _LowRankPart:
+    """The binary low-rank experts (`lb.*`). Each projection is two indexed
+    GEMMs with signs as 2-bit codes (1, 3 -> -1, +1): `V^T` per (expert, path)
+    with the rank scale `l` as its row scale, then `U` per expert with `h_p`
+    as the scale of path `p`'s columns; the column scale `g` is applied to the
+    inputs first."""
+
+    def __init__(self, stored: dict[str, torch.Tensor], shapes):
+        self.first, self.second, self.g, self.rank = {}, {}, {}, {}
+        for name, (n, k) in zip(("w13", "w2"), shapes):
+            u, v = stored.pop(f"lb.{name}.u"), stored.pop(f"lb.{name}.v")
+            h, g, l_ = (stored.pop(f"lb.{name}.{x}") for x in ("h", "g", "l"))
+            num, r = v.shape[0], v.shape[1] // 2
+            assert r % 64 == 0 and v.shape[2] * 8 == k and u.shape[1] == n, (r, k, n)
+            codes = torch.cat([_signs(v[a : a + 8]) + 2 for a in range(0, num, 8)])
+            scale = l_.reshape(num * 2, r, 1).expand(-1, -1, k // 64).to(torch.bfloat16)
+            self.first[name] = _Gemm.uint(codes.view(num * 2, r, k), scale, 2)
+            del codes
+            codes = torch.cat([_signs(u[a : a + 8]) + 2 for a in range(0, num, 8)])
+            scale = h.transpose(1, 2).repeat_interleave(r // 64, dim=2)
+            if name == "w13":
+                codes, scale = _interleave(codes), _interleave(scale)
+            self.second[name] = _Gemm.uint(codes, scale.to(torch.bfloat16), 2)
+            del codes
+            self.g[name] = g.to(torch.bfloat16).contiguous()
+            self.rank[name] = r
+        self.num_experts = num
+
+    def gemm_into(self, name, inputs, out, local, top_k):
+        """Writes the rows of `out` whose expert is low-rank; `local` `[rows]`
+        holds each row's low-rank expert (-1: another part's)."""
+        rows, k = local.numel(), inputs.shape[1]
+        scaled = torch.empty((rows * 2, k), dtype=torch.bfloat16, device=inputs.device)
+        block = 256
+        _path_scale_kernel[(rows, 2, triton.cdiv(k, block))](
+            inputs, local, self.g[name], scaled, TOPK=top_k, K=k, B=block
+        )
+        paths = torch.arange(2, device=local.device, dtype=local.dtype)
+        pair = torch.where(local[:, None] >= 0, local[:, None] * 2 + paths, -1)
+        first, second = self.first[name], self.second[name]
+        r = self.rank[name]
+        inner = torch.empty((rows * 2, r), dtype=torch.bfloat16, device=inputs.device)
+        align = moe_align_block_size(
+            pair.reshape(-1, 1),
+            first.block_m(rows * 2),
+            first.num_experts,
+            ignore_invalid_experts=True,
+        )[:3]
+        first.gemm_into(scaled, inner, align, 1, rows * 2)
+        del scaled
+        align = moe_align_block_size(
+            local.reshape(-1, 1),
+            second.block_m(rows),
+            second.num_experts,
+            ignore_invalid_experts=True,
+        )[:3]
+        second.gemm_into(inner.view(rows, 2 * r), out, align, 1, rows)
 
 
 class LokalN1MoE(nn.Module):
@@ -226,12 +389,16 @@ class LokalN1MoE(nn.Module):
         self.stored: dict[str, torch.Tensor] = {}
         self.p: _Part | None = None
         self.e: _Part | None = None
+        self.lb: _LowRankPart | None = None
+        self.low_rank = getattr(config, "expert_format", "lean") == "p4lb"
 
     def take(self, name: str, tensor: torch.Tensor) -> None:
         """A file tensor of this layer (`p.w13.codes`, `e_ids`, `gate.bias`...)."""
         self.stored[name] = tensor.to(self.router.device)
 
     def process_weights_after_loading(self) -> None:
+        if self.low_rank:
+            return self._load_low_rank()
         t = self.stored
         p_ids, e_ids = t.pop("p_ids").long(), t.pop("e_ids").long()
         assert (len(p_ids), len(e_ids)) == (self.num_p, self.num_e)
@@ -257,6 +424,55 @@ class LokalN1MoE(nn.Module):
         self.p_ext, self.e_ext = (torch.cat((m, minus)) for m in maps)
         self.ne = triton.next_power_of_2(max(self.num_p, self.num_e))
         torch.cuda.empty_cache()
+
+    def _load_low_rank(self) -> None:
+        t = self.stored
+        p_ids, lb_ids = t.pop("p_ids").long(), t.pop("lb_ids").long()
+        assert (len(p_ids), len(lb_ids)) == (self.num_p, self.num_e)
+        assert len(p_ids) + len(lb_ids) == self.num_experts
+        self.router[p_ids] = t.pop("p.router").to(torch.bfloat16)
+        self.router[lb_ids] = t.pop("lb.router").to(torch.bfloat16)
+        self.router_bias.copy_(t.pop("gate.bias").float())
+        self.p = _Nvfp4Part(t)
+        self.lb = _LowRankPart(t, self.shapes)
+        assert not t, sorted(t)
+        dev = self.router.device
+        minus = torch.full((1,), -1, dtype=torch.int32, device=dev)
+        maps = []
+        for ids in (p_ids, lb_ids):
+            m = torch.full((self.num_experts,), -1, dtype=torch.int32, device=dev)
+            m[ids] = torch.arange(len(ids), dtype=torch.int32, device=dev)
+            maps.append(torch.cat((m, minus)))
+        self.p_ext, self.lb_ext = maps
+        torch.cuda.empty_cache()
+
+    def _experts_low_rank(self, x, ids, weights, src2dst):
+        tokens, topk = ids.shape
+        rows = tokens * topk
+        local_p = self.p_ext[ids]
+        local_lb = self.lb_ext[ids].reshape(-1)
+        gate_up = torch.empty(
+            (rows, self.shapes[0][0]), dtype=torch.bfloat16, device=x.device
+        )
+        align = {
+            n: moe_align_block_size(
+                local_p,
+                self.p.block_m(n, rows),
+                self.p.num_experts,
+                ignore_invalid_experts=True,
+            )[:3]
+            for n in ("w13", "w2")
+        }
+        self.p.gemm_into("w13", x, gate_up, align["w13"], topk, rows)
+        self.lb.gemm_into("w13", x, gate_up, local_lb, topk)
+        activated = swiglu(gate_up, weights, src2dst, self.gate_cap, self.up_cap)
+        del gate_up
+        down = torch.empty(
+            (rows, self.shapes[1][0]), dtype=torch.bfloat16, device=x.device
+        )
+        self.p.gemm_into("w2", activated, down, align["w2"], 1, rows)
+        self.lb.gemm_into("w2", activated, down, local_lb, 1)
+        return down
 
     def _group(self, ids: torch.Tensor, rows: int, m: int):
         """Both parts' row grouping in one launch."""
@@ -332,5 +548,6 @@ class LokalN1MoE(nn.Module):
             self.expert_bounds,
             None,
         )
-        down = self._experts(x, ids, weights, src2dst)
+        experts = self._experts_low_rank if self.low_rank else self._experts
+        down = experts(x, ids, weights, src2dst)
         return combine(down, src2dst, self.topk, x.dtype)

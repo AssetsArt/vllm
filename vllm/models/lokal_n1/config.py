@@ -12,13 +12,23 @@ LOKAL_N1_ARCHITECTURE = "LokalN1ForConditionalGeneration"
 
 
 class LokalN1TextConfig(Inkling2ModelConfig):
-    """`experts[layer] = [p, e]`: the layer's 3-bit and 2-bit experts."""
+    """`experts[layer] = [p, e]`: the layer's two groups of experts, 3-bit and
+    2-bit (`expert_format` "lean"), or NVFP4 and binary low-rank ("p4lb")."""
 
     model_type = "lokal_n1_text"
 
-    def __init__(self, *, experts: list[list[int]] | None = None, **kwargs: Any):
+    def __init__(
+        self,
+        *,
+        experts: list[list[int]] | None = None,
+        expert_format: str = "lean",
+        **kwargs: Any,
+    ):
         super().__init__(**kwargs)
+        if expert_format not in ("lean", "p4lb"):
+            raise ValueError(f"unknown expert_format {expert_format!r}")
         self.experts = experts
+        self.expert_format = expert_format
         if experts is not None and len(experts) != self.num_hidden_layers:
             raise ValueError("experts needs one [p, e] pair per layer")
 
