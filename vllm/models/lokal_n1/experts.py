@@ -19,6 +19,9 @@ Format `p4lb`: every expert is kept. `p_ids`, `p.router` and
 rows (bit `i` of byte `j` is column `8j + i`, 1 = +1), path `p` = rank
 columns `[p r, (p + 1) r)`; `h` `[n, 2, N]`, `g` `[n, 2, K]`, `l` `[n, 2, r]`;
 `w13` rows are the gate rows, then the up rows.
+
+Format `p3lb`: as `p4lb`, with the `p` experts in 3 bits as in `lean`
+(`p.{w13,w2}.{codes,scale}`).
 """
 
 import json
@@ -408,7 +411,9 @@ class LokalN1MoE(nn.Module):
         self.p: _Part | None = None
         self.e: _Part | None = None
         self.lb: _LowRankPart | None = None
-        self.low_rank = getattr(config, "expert_format", "lean") == "p4lb"
+        expert_format = getattr(config, "expert_format", "lean")
+        self.low_rank = expert_format in ("p4lb", "p3lb")
+        self.p3 = expert_format == "p3lb"
 
     def take(self, name: str, tensor: torch.Tensor) -> None:
         """A file tensor of this layer (`p.w13.codes`, `e_ids`, `gate.bias`...)."""
@@ -450,15 +455,21 @@ class LokalN1MoE(nn.Module):
         if (len(p_ids), len(lb_ids)) != (self.num_p, self.num_e) or not torch.equal(
             every, torch.arange(self.num_experts)
         ):
-            raise ValueError("p4lb layers need p_ids and lb_ids covering every expert")
+            raise ValueError("low-rank layers need p_ids and lb_ids covering every expert")
         self.router[p_ids] = t.pop("p.router").to(torch.bfloat16)
         self.router[lb_ids] = t.pop("lb.router").to(torch.bfloat16)
         self.router_bias.copy_(t.pop("gate.bias").float())
-        for name, (n, k) in zip(("w13", "w2"), self.shapes):
-            codes = t[f"p4.{name}.codes"]
-            if tuple(codes.shape) != (self.num_p, n, k // 2):
-                raise ValueError(f"p4.{name}: unexpected NVFP4 tensor shapes")
-        self.p = _Nvfp4Part(t)
+        if self.p3:
+            for name, (n, k) in zip(("w13", "w2"), self.shapes):
+                if tuple(t[f"p.{name}.codes"].shape) != (self.num_p, n, k * 3 // 8):
+                    raise ValueError(f"p.{name}: unexpected 3-bit tensor shapes")
+            self.p = _Part(t, "p", 3, self.shapes)
+        else:
+            for name, (n, k) in zip(("w13", "w2"), self.shapes):
+                codes = t[f"p4.{name}.codes"]
+                if tuple(codes.shape) != (self.num_p, n, k // 2):
+                    raise ValueError(f"p4.{name}: unexpected NVFP4 tensor shapes")
+            self.p = _Nvfp4Part(t)
         self.lb = _LowRankPart(t, self.shapes)
         if self.lb.num_experts != self.num_e:
             raise ValueError("lb tensors do not hold one expert per lb_ids entry")
