@@ -252,6 +252,19 @@ class LokalN1DecoderLayer(Inkling2LoopDecoderLayer):
             super().process_weights_after_loading()
 
 
+class _DraftInputEmbedding(nn.Module):
+    """The target's input embedding (the 4-bit token table, then `embed_norm`) for
+    a drafter that shares it, as `draft_input_embedding`: the drafter's inputs are
+    embedded as the target's own. Holds no parameters of its own."""
+
+    def __init__(self, model: "LokalN1Model") -> None:
+        super().__init__()
+        object.__setattr__(self, "_model", model)  # a reference, not a submodule
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return self._model.embed_input_ids(input_ids)
+
+
 class LokalN1Model(Inkling2LoopModel):
     """The Inkling 2 loop model with lokal-n1 layers and a 4-bit input table."""
 
@@ -298,6 +311,7 @@ class LokalN1Model(Inkling2LoopModel):
             ),
             persistent=False,
         )
+        self.draft_input_embedding = _DraftInputEmbedding(self)
 
 
 class LokalN1LogitsProcessor(LogitsProcessor):
@@ -311,6 +325,10 @@ class LokalN1ForConditionalGeneration(Inkling2ForConditionalGeneration):
     CUDA graphs) is Inkling 2's, with the encoder's linears in 4 bits."""
 
     supports_lora = False
+    # DFlash drafts (incoai/Inkling-2-Mini-DFlash2) give their target_layer_ids as
+    # layer visits, the last one the final-norm output, as the loop numbers its
+    # aux hidden states: they are used without vLLM's usual +1.
+    dflash_target_layer_ids_as_is = True
     _renames = (
         ("model.llm.", "model."),
         (".q_l2_clip.scale", ".q_scale"),

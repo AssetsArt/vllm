@@ -24,7 +24,10 @@ def set_eagle3_aux_hidden_state_layers(
         raise RuntimeError("Expected model instance for EAGLE3 configuration")
     eagle3_model = cast(SupportsEagle3, model)
 
-    aux_layers = get_eagle3_aux_layers_from_config(spec_config)
+    aux_layers = get_eagle3_aux_layers_from_config(
+        spec_config,
+        dflash_ids_as_is=getattr(model, "dflash_target_layer_ids_as_is", False),
+    )
     if aux_layers:
         logger.info("Using Eagle3 auxiliary layers from config: %s", aux_layers)
     else:
@@ -48,7 +51,14 @@ def verify_supports_aux_hidden_states_over_pp(model: nn.Module, method: str) -> 
 
 def get_eagle3_aux_layers_from_config(
     spec_config: SpeculativeConfig,
+    dflash_ids_as_is: bool = False,
 ) -> tuple[int, ...] | None:
+    """The target layers whose hidden states the drafter reads.
+
+    `dflash_ids_as_is`: the target numbers its aux layers as DFlash's
+    `target_layer_ids` do (Inkling 2's layer visits, whose last id is the
+    final-norm output), so they are used without the usual +1.
+    """
     if not (spec_config and spec_config.draft_model_config):
         return None
     hf_config = spec_config.draft_model_config.hf_config
@@ -57,7 +67,10 @@ def get_eagle3_aux_layers_from_config(
         dflash_config = getattr(hf_config, "dflash_config", None)
         if dflash_config and isinstance(dflash_config, dict):
             # Add 1 to convert DFlash's aux layer id semantics
-            layer_ids = [i + 1 for i in (dflash_config.get("target_layer_ids") or [])]
+            shift = 0 if dflash_ids_as_is else 1
+            layer_ids = [
+                i + shift for i in (dflash_config.get("target_layer_ids") or [])
+            ]
     if not layer_ids:
         dspark_layer_ids = getattr(hf_config, "dspark_target_layer_ids", None)
         if dspark_layer_ids:

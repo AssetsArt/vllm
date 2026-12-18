@@ -86,9 +86,16 @@ def get_target_lm_head(target_model: nn.Module, target_language_model: nn.Module
 def maybe_share_target_embed(
     draft_model: nn.Module, draft_inner: nn.Module, target_inner: nn.Module
 ) -> None:
-    """Share the target input embedding with the drafter when needed."""
-    target_embed = getattr(target_inner, "embed_tokens", None) or getattr(
-        target_inner, "embedding", None
+    """Share the target input embedding with the drafter when needed.
+
+    A target whose input embedding is more than its token table (Inkling 2
+    normalizes the looked-up rows) gives the drafter that whole embedding as
+    `draft_input_embedding`.
+    """
+    target_embed = (
+        getattr(target_inner, "draft_input_embedding", None)
+        or getattr(target_inner, "embed_tokens", None)
+        or getattr(target_inner, "embedding", None)
     )
     if isinstance(target_embed, PPMissingLayer):
         target_embed = None

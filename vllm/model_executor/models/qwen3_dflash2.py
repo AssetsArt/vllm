@@ -477,6 +477,9 @@ class CandidateSelector(nn.Module):
     ) -> None:
         super().__init__()
         self.top_k = top_k
+        # Set for drafts trained with the soft cap on the corrected scores
+        # (selector_softcap_mode "after_correction"), not on the unary logits.
+        self.post_softcap: float | None = None
         self.predecessor_codebook = nn.Parameter(
             torch.empty(vocab_size, rank, dtype=params_dtype), requires_grad=False
         )
@@ -501,7 +504,7 @@ class CandidateSelector(nn.Module):
         anchor_token_ids: torch.Tensor,
     ) -> torch.Tensor:
         hidden = self.hidden_projection(hidden_states)
-        return _score_edges(
+        scores = _score_edges(
             self.predecessor_codebook,
             self.successor_codebook,
             candidate_ids,
@@ -510,6 +513,9 @@ class CandidateSelector(nn.Module):
             anchor_token_ids,
             self.top_k,
         )
+        if self.post_softcap:
+            scores = torch.tanh(scores / self.post_softcap) * self.post_softcap
+        return scores
 
 
 class DFlash2Qwen3Model(DFlashQwen3Model):
@@ -556,6 +562,17 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         draft_config = self.config.dflash_config
         softcap = float(draft_config.get("final_logit_softcapping") or 0.0)
+        # "after_correction" (Inkling-2-Mini-DFlash2): the candidates' logits stay
+        # uncapped and the selector caps its corrected scores instead.
+        mode = draft_config.get("selector_softcap_mode", "before_correction")
+        if mode not in ("before_correction", "after_correction"):
+            raise ValueError(f"unknown selector_softcap_mode {mode!r}")
+        if mode == "after_correction" and softcap > 0:
+            self.model.candidate_selector.post_softcap = softcap
+            softcap = 0.0
+        # Rows of the target's table past its real vocabulary are padding.
+        text_cfg = vllm_config.model_config.hf_text_config
+        self.valid_vocab_size = getattr(text_cfg, "unpadded_vocab_size", None)
         # Candidates index the selector codebooks, which have the draft's
         # vocabulary; the target's vocabulary can be larger.
         self.candidate_logits_processor = LogitsProcessor(
@@ -567,6 +584,21 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
     def compute_candidates(
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if not hasattr(self.lm_head, "quant_method"):
+            # A target head that is a plain module returning logits (lokal-n1's
+            # 4-bit Head4, one GPU) rather than a VocabParallelEmbedding.
+            proc = self.candidate_logits_processor
+            logits = self.lm_head(hidden_states).float()
+            vocab = min(proc.org_vocab_size, self.valid_vocab_size or logits.shape[-1])
+            if vocab < logits.shape[-1]:
+                logits[..., vocab:] = -float("inf")
+            top_k = self.model.candidate_selector.top_k
+            values, ids = torch.topk(logits, top_k, dim=-1)
+            if proc.scale != 1.0:
+                values = values * proc.scale
+            if proc.soft_cap is not None:
+                values = torch.tanh(values / proc.soft_cap) * proc.soft_cap
+            return ids.to(torch.int64), values
         return self.candidate_logits_processor.get_top_k_tokens(
             self.lm_head, hidden_states, self.model.candidate_selector.top_k
         )
